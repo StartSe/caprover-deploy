@@ -64,7 +64,7 @@ jobs:
         run: .github/scripts/update-vars.sh
 
       - name: Install CapRover CLI
-        run: npm install -g caprover
+        run: npm install -g caprover@2.3.1
 
       - name: Deploy to CapRover
         run: |
