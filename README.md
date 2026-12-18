@@ -1,13 +1,14 @@
 # Guia de Deploy no CapRover
 
-Este guia descreve como realizar o deploy de uma aplicação no CapRover utilizando GitHub Actions e scripts bash para atualização automática de variáveis de ambiente.
+Este guia descreve como realizar o deploy de uma aplicação no CapRover utilizando GitHub Actions com **App Token**.
+
+> **O painel do CapRover tem 2FA (autenticação em dois fatores).** Por isso o deploy **não usa mais a senha de administração**: login por senha falha com `{"status":1114,"description":"Enter OTP token as well"}`. Cada app deve usar o seu próprio *App Token*, que só permite fazer deploy daquele app e não passa pelo 2FA.
 
 ## Pré-requisitos
 
 1. **Servidor CapRover** configurado e acessível.
-2. **Docker e CapRover CLI** instalados localmente.
-3. **GitHub Actions** configurado para automação do deploy.
-4. **Arquivo `captain-definition`** criado com o seguinte conteúdo:
+2. **GitHub Actions** configurado para automação do deploy.
+3. **Arquivo `captain-definition`** criado com o seguinte conteúdo:
 
 ```json
 {
@@ -18,15 +19,21 @@ Este guia descreve como realizar o deploy de uma aplicação no CapRover utiliza
 
 ## Passos para Deploy
 
-### 1. Criar Secrets no GitHub
+### 1. Habilitar o App Token no CapRover
 
-No repositório do GitHub, adicione os seguintes secrets:
-- `CAPROVER_PASSWORD`: Senha de administração do CapRover.
-- `CAPROVER_SERVER`: URL do servidor CapRover.
-- `CAPROVER_APP_NAME`: Nome da aplicação no CapRover.
-- `CAPROVER_APP_PORT`: Porta da aplicação.
+No painel do CapRover, abra o app, vá na aba **Deployment** e clique em **Enable App Token**. Copie o token gerado.
 
-### 2. Configurar GitHub Actions
+O token vale **só para aquele app** e **só para deploy**: ele não consegue alterar variáveis de ambiente nem a definição do app (a API de administração o rejeita com `status 1106`). Para trocar o token (rotação), desabilite e habilite de novo a opção no mesmo lugar e atualize o secret no GitHub.
+
+### 2. Criar Secrets no GitHub
+
+No repositório do GitHub, em um *Environment* (por exemplo `production`), adicione:
+- `CAPROVER_SERVER`: URL do servidor CapRover, com `https://`.
+- `CAPROVER_APP_TOKEN`: o App Token do passo anterior. É **por app**: crie direto no GitHub, não em uma pasta compartilhada entre repositórios (ela replicaria o mesmo token em todos).
+
+O nome do app fica no próprio workflow (`APP_NAME`), não em secret.
+
+### 3. Configurar GitHub Actions
 
 Crie um workflow no GitHub Actions (`.github/workflows/deploy.yml`):
 
@@ -39,15 +46,13 @@ on:
   workflow_dispatch:
 
 env:
-  SECRETS: ${{ toJson(secrets) || '{}' }}
-  CAPROVER_PASSWORD: ${{ secrets.CAPROVER_PASSWORD }}
-  CAPROVER_SERVER: ${{ secrets.CAPROVER_SERVER }}
-  CAPROVER_APP_NAME: app-exemplo
-  CAPROVER_APP_PORT: 8080
+  APP_NAME: app-exemplo
+  BRANCH_NAME: main
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    environment: production
     steps:
       - name: Checkout code
         uses: actions/checkout@v3
@@ -55,83 +60,33 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v3
         with:
-          node-version: "20"
-
-      - name: Grant execute permissions for update-vars.sh
-        run: chmod +x .github/scripts/update-vars.sh
-
-      - name: Update ENV variables
-        run: .github/scripts/update-vars.sh
+          node-version: "22.x"
 
       - name: Install CapRover CLI
         run: npm install -g caprover@2.3.1
 
       - name: Deploy to CapRover
+        env:
+          CAPROVER_SERVER: ${{ secrets.CAPROVER_SERVER }}
+          CAPROVER_APP_TOKEN: ${{ secrets.CAPROVER_APP_TOKEN }}
         run: |
-          caprover login -u ${{ env.CAPROVER_SERVER }} -p ${{ env.CAPROVER_PASSWORD }} -n default
-          caprover deploy -h ${{ env.CAPROVER_SERVER }} -p ${{ env.CAPROVER_PASSWORD }} -a ${{ env.CAPROVER_APP_NAME }}
+          caprover deploy -h "$CAPROVER_SERVER" --appToken "$CAPROVER_APP_TOKEN" -b "$BRANCH_NAME" -a "$APP_NAME"
 ```
 
-### 3. Criar Script `update-vars.sh`
+### 4. Variáveis de ambiente
 
-Crie o arquivo `.github/scripts/update-vars.sh` com o seguinte conteúdo:
+As variáveis de ambiente do app são **gerenciadas no painel do CapRover** (aba **App Configs**). O workflow não as atualiza: a API que altera variáveis exige login de administração (senha + código do 2FA) e o App Token não tem essa permissão. Ao criar uma variável nova, cadastre-a no painel **antes** do deploy.
 
-```bash
-#!/bin/bash
+> Não use o antigo script `update-vars.sh` / `update-envs-prod.sh`: ele faz login por senha (falha com 2FA) e, além disso, envia `appDeployTokenConfig.enabled=false`, o que **desabilitaria o App Token** do app.
 
-CAPROVER_PASSWORD="${CAPROVER_PASSWORD}"
-SECRETS_JSON="${SECRETS}"
-API_URL="${CAPROVER_SERVER}"
-APP_NAME="${CAPROVER_APP_NAME}"
-APP_PORT="${CAPROVER_APP_PORT}"
-AUTH_TOKEN=""
+### 5. Executar o Deploy
 
-caprover_login() {
-    RESPONSE=$(curl -s -X POST "$API_URL/api/v2/login" \
-        -H "accept: application/json" \
-        -H "content-type: application/json" \
-        -d "{\"password\": \"$CAPROVER_PASSWORD\"}")
+Após configurar o workflow, basta realizar um push para a branch `main` ou acionar o deploy manualmente pelo GitHub Actions.
 
-    AUTH_TOKEN=$(echo "$RESPONSE" | jq -r '.data.token')
+**Atenção:** com App Token a CLI não acompanha o build. O job do GitHub termina quando o CapRover **aceita** o envio, antes de o build acabar, e um erro de build não derruba o job. Confira o resultado no painel (aba **Deployment**, logs de build e versão ativa) ou no endpoint de saúde da aplicação.
 
-    if [[ "$AUTH_TOKEN" == "null" || -z "$AUTH_TOKEN" ]]; then
-        echo "Authentication failed on CapRover."
-        exit 1
-    fi
-}
+## Problemas comuns
 
-update_app_definitions() {
-    JSON_PAYLOAD=$(jq -n \
-        --arg appName "$APP_NAME" \
-        --arg containerHttpPort "$APP_PORT" \
-        '{
-            appName: $appName,
-            containerHttpPort: ($containerHttpPort | tonumber)
-        }')
-
-    RESPONSE=$(curl -s -X POST "$API_URL/api/v2/user/apps/appDefinitions/update" \
-        -H "x-captain-auth: $AUTH_TOKEN" \
-        -H "x-namespace: captain" \
-        -H "Content-Type: application/json" \
-        -d "$JSON_PAYLOAD")
-
-    EXPECTED_RESPONSE='{"status":100,"description":"Updated App Definition Saved","data":{}}'
-
-    if [[ "$RESPONSE" != "$EXPECTED_RESPONSE" ]]; then
-        echo "❌ Error updating application settings."
-        echo "➡️ Server response: $RESPONSE"
-        exit 1
-    fi
-
-    echo "✅ ENVs update successful!"
-}
-
-caprover_login
-update_app_definitions
-```
-
-### 4. Executar o Deploy
-
-Após configurar o workflow e o script, basta realizar um push para a branch `main` ou acionar o deploy manualmente pelo GitHub Actions.
-
-O CapRover irá processar o deploy automaticamente e a aplicação estará disponível no servidor configurado. 🚀
+- `{"status":1114,"description":"Enter OTP token as well"}`: o workflow está usando senha. Troque para App Token.
+- `{"status":1106,"description":"Auth token corrupted"}` ao tentar alterar o app: esperado, o App Token só faz deploy.
+- Deploy "verde" mas a aplicação não atualizou: veja os logs de build no painel do CapRover.
